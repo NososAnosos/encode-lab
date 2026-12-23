@@ -5,6 +5,7 @@ const path = require("path")
 const vm = require("vm")
 const assert = require("assert")
 const crypto = require("crypto")
+const { execFileSync } = require("child_process")
 
 // Load plugin/codecs.js directly, stripping QML's ".pragma library" header
 const codecPath = path.resolve(__dirname, "..", "plugin", "codecs.js")
@@ -42,7 +43,10 @@ test("Registry has all expected codecs", () => {
         "base64", "base64url", "base32", "base36", "base58", "base62", "base85",
         "hex", "binary", "decimal", "octal",
         "url", "html", "unicode", "jsescape", "quotedprintable", "punycode", "json",
-        "rot13", "rot47", "caesar", "atbash", "vigenere", "morse",
+        "rot13", "rot47", "caesar", "atbash", "baconian", "railfence", "monoalphabetic",
+        "affine", "vigenere", "gronsfeld", "beaufort", "autokey", "columnar",
+        "playfair", "bifid", "morse",
+        "aes128gcm", "aes256gcm", "chacha20poly1305",
         "xor", "hashes", "jwt", "magic"
     ]) {
         assert(ids.includes(expected), "Missing codec: " + expected)
@@ -113,8 +117,10 @@ test("Hex, Binary, Decimal, Octal options", () => {
 })
 
 // 8. Web & Escapes
-test("URL component, all-bytes, and double", () => {
+test("URL component, form, all-bytes, and double", () => {
     assert.strictEqual(C.runCodec("url", "a b/c?d=1", true, { variant: "component" }), "a%20b%2Fc%3Fd%3D1")
+    assert.strictEqual(C.runCodec("url", "a b/c", true, { variant: "form" }), "a+b%2Fc")
+    assert.strictEqual(C.runCodec("url", "a+b%2Fc", false, { variant: "form" }), "a b/c")
     assert.strictEqual(C.runCodec("url", "Hi", true, { variant: "all" }), "%48%69")
     assert.strictEqual(C.runCodec("url", "%48%69", false, { variant: "all" }), "Hi")
     assert.strictEqual(C.runCodec("url", "../etc", true, { variant: "double" }), "..%252Fetc")
@@ -152,6 +158,9 @@ test("JS/C Escape, Quoted-Printable, Punycode, JSON", () => {
 
     assert.strictEqual(C.runCodec("json", '{"b":1,"a":2}', true, { sortKeys: true, indent: "2" }), '{\n  "a": 2,\n  "b": 1\n}')
     assert.strictEqual(C.runCodec("json", '{\n  "a": 1\n}', false), '{"a":1}')
+    const jstr = C.runCodec("json", 'line1\n"quote"', true, { mode: "string" })
+    assert.strictEqual(jstr, '"line1\\n\\"quote\\""')
+    assert.strictEqual(C.runCodec("json", jstr, false, { mode: "string" }), 'line1\n"quote"')
 })
 
 // 9. Ciphers
@@ -175,6 +184,82 @@ test("ROT13, ROT47, Caesar, Atbash, Vigenere, Morse", () => {
 
     assert.strictEqual(C.runCodec("morse", "SOS 123", true), "... --- ... / .---- ..--- ...--")
     assert.strictEqual(C.runCodec("morse", "... --- ... / .---- ..--- ...--", false), "SOS 123")
+})
+
+test("Classical ciphers merged from v1.1.3 (Baconian, Rail Fence, Substitution, Affine, Gronsfeld, Beaufort, Autokey, Columnar, Playfair, Bifid)", () => {
+    const sample = "Hello, World! 🚀 123"
+
+    // Baconian (preserves case + non-letters via U+XXXX)
+    const bac = C.runCodec("baconian", sample, true)
+    assert.strictEqual(C.runCodec("baconian", bac, false), sample)
+
+    // Rail Fence (rails + offset)
+    const rf = C.runCodec("railfence", sample, true, { rails: 4, offset: 2 })
+    assert.strictEqual(C.runCodec("railfence", rf, false, { rails: 4, offset: 2 }), sample)
+
+    // Monoalphabetic substitution
+    const sub = C.runCodec("monoalphabetic", sample, true, { alphabet: "QWERTYUIOPASDFGHJKLZXCVBNM" })
+    assert.strictEqual(C.runCodec("monoalphabetic", sub, false, { alphabet: "QWERTYUIOPASDFGHJKLZXCVBNM" }), sample)
+    assert.throws(() => C.runCodec("monoalphabetic", "abc", true, { alphabet: "AAA" }))
+
+    // Affine
+    const aff = C.runCodec("affine", sample, true, { multiplier: 5, offset: 8 })
+    assert.strictEqual(C.runCodec("affine", aff, false, { multiplier: 5, offset: 8 }), sample)
+    assert.throws(() => C.runCodec("affine", "abc", true, { multiplier: 4, offset: 8 }))
+
+    // Gronsfeld
+    const gro = C.runCodec("gronsfeld", sample, true, { key: "31415" })
+    assert.strictEqual(C.runCodec("gronsfeld", gro, false, { key: "31415" }), sample)
+
+    // Beaufort (self-inverse)
+    const bea = C.runCodec("beaufort", sample, true, { key: "FORTIFICATION" })
+    assert.strictEqual(C.runCodec("beaufort", bea, true, { key: "FORTIFICATION" }), sample)
+
+    // Autokey
+    const auto = C.runCodec("autokey", sample, true, { key: "QUEENLY" })
+    assert.strictEqual(C.runCodec("autokey", auto, false, { key: "QUEENLY" }), sample)
+
+    // Columnar transposition
+    const col = C.runCodec("columnar", sample, true, { key: "ZEBRAS" })
+    assert.strictEqual(C.runCodec("columnar", col, false, { key: "ZEBRAS" }), sample)
+
+    // Playfair (5x5 I/J merged, uppercase letters)
+    const pf = C.runCodec("playfair", "HIDE THE GOLD IN THE TREE STUMP", true, { key: "PLAYFAIR", filler: "X" })
+    assert.strictEqual(pf.length % 2, 0)
+    const pfDec = C.runCodec("playfair", pf, false, { key: "PLAYFAIR", filler: "X" })
+    assert(pfDec.startsWith("HIDETHEGOLDINTHETREXESTUMP"))
+
+    // Bifid
+    const bif = C.runCodec("bifid", "FLEEATONCE", true, { key: "BGWKZQPNDSIOAXEFCLUMTHYVR", period: 5 })
+    assert.strictEqual(C.runCodec("bifid", bif, false, { key: "BGWKZQPNDSIOAXEFCLUMTHYVR", period: 5 }), "FLEEATONCE")
+})
+
+test("Authenticated AEAD ciphers via plugin/aead.py (AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305)", () => {
+    const aeadPath = path.resolve(__dirname, "..", "plugin", "aead.py")
+    function callAead(payload) {
+        const out = execFileSync("python3", ["-B", aeadPath], {
+            input: JSON.stringify(payload) + "\n",
+            encoding: "utf8"
+        })
+        return JSON.parse(out)
+    }
+
+    for (const [codec, keyHexLen] of [["aes128gcm", 32], ["aes256gcm", 64], ["chacha20poly1305", 64]]) {
+        const keyResp = callAead({ mode: "key", codec })
+        assert.strictEqual(keyResp.key.length, keyHexLen)
+
+        const msg = "Authenticated UTF-8 secret 🚀🔐"
+        const aad = "header-context-v2"
+        const enc = callAead({ mode: "encode", codec, value: msg, key: keyResp.key, aad })
+        assert(enc.value && !enc.error, `Encrypt failed for ${codec}: ${enc.error}`)
+
+        const dec = callAead({ mode: "decode", codec, value: enc.value, key: keyResp.key, aad })
+        assert.strictEqual(dec.value, msg)
+
+        // Wrong AAD must fail authentication
+        const badAad = callAead({ mode: "decode", codec, value: enc.value, key: keyResp.key, aad: "wrong" })
+        assert(badAad.error && badAad.error.includes("Authentication failed"))
+    }
 })
 
 // 10. XOR

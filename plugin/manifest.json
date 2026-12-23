@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "nosos.encoding",
+  "name": "Encoding Lab",
+  "version": "2.0.0",
+  "author": "nosos",
+  "description": "Encode, decode, hash, auto-detect, chain transforms, and test classical and authenticated ciphers.",
+  "kinds": [
+    "overlay"
+  ],
+  "entryPoints": {
+    "overlay": "EncodingLab.qml"
+  }
+}

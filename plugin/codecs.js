@@ -583,6 +583,9 @@ function octalDecode(str) {
 
 function urlEncode(str, opts) {
     var variant = (opts && opts.variant) || "component"
+    if (variant === "form") {
+        return encodeURIComponent(str).replace(/%20/g, "+")
+    }
     if (variant === "all") {
         var bytes = stringToUtf8Bytes(str)
         var out = ""
@@ -603,6 +606,9 @@ function urlDecode(str, opts) {
     if (variant === "double") {
         var once = decodeURIComponent(str.replace(/\+/g, " "))
         return decodeURIComponent(once.replace(/\+/g, " "))
+    }
+    if (variant === "form") {
+        return decodeURIComponent(str.replace(/\+/g, " "))
     }
     return decodeURIComponent(str.replace(/\+/g, " "))
 }
@@ -957,6 +963,12 @@ function sortJsonKeys(val) {
 }
 
 function jsonFormat(str, pretty, opts) {
+    if (opts && opts.mode === "string") {
+        if (pretty) return JSON.stringify(str)
+        var unquoted = JSON.parse(str)
+        if (typeof unquoted !== "string") throw new Error("Enter a JSON string enclosed in double quotes.")
+        return unquoted
+    }
     var parsed = JSON.parse(str)
     if (opts && opts.sortKeys) parsed = sortJsonKeys(parsed)
     var indent = (opts && opts.indent === "4") ? 4 : 2
@@ -1047,6 +1059,303 @@ function vigenereTransform(str, key, decode) {
         } else {
             out += str[i]
         }
+    }
+    return out
+}
+
+// --- Additional Classical Ciphers (merged from Encoding Lab v1.1.3) ---
+
+var UPPER_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+function cipherLettersOnly(raw, fieldName) {
+    var value = String(raw || "").trim().toUpperCase()
+    if (!value || /[^A-Z]/.test(value)) {
+        throw new Error("Enter A-Z letters for " + fieldName + ".")
+    }
+    return value
+}
+
+function cipherIntRange(raw, fieldName, minV, maxV) {
+    var n = parseInt(raw, 10)
+    if (isNaN(n) || String(raw).trim() === "" || !/^-?\d+$/.test(String(raw).trim())) {
+        throw new Error("Enter a whole number for " + fieldName + ".")
+    }
+    if (n < minV || n > maxV) {
+        throw new Error(fieldName + " must be between " + minV + " and " + maxV + ".")
+    }
+    return n
+}
+
+function cipherSubstitute(text, fn) {
+    var out = ""
+    var idx = 0
+    for (var i = 0; i < text.length; i++) {
+        var c = text.charCodeAt(i)
+        if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) {
+            var isUpper = c >= 65 && c <= 90
+            var val = isUpper ? (c - 65) : (c - 97)
+            var mapped = ((fn(val, idx) % 26) + 26) % 26
+            out += String.fromCharCode((isUpper ? 65 : 97) + mapped)
+            idx++
+        } else {
+            out += text[i]
+        }
+    }
+    return out
+}
+
+function cipherPermute(text, order, decrypt) {
+    if (!decrypt) {
+        var out = ""
+        for (var i = 0; i < order.length; i++) out += text[order[i]]
+        return out
+    }
+    var arr = new Array(text.length)
+    for (var j = 0; j < order.length; j++) arr[order[j]] = text[j]
+    return arr.join("")
+}
+
+function gcdInt(a, b) {
+    a = Math.abs(a); b = Math.abs(b)
+    while (b !== 0) { var t = a % b; a = b; b = t }
+    return a
+}
+
+function baconianEncode(text) {
+    var out = []
+    for (var i = 0; i < text.length; i++) {
+        var cp = text.codePointAt(i)
+        if (cp > 0xffff) i++
+        if ((cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)) {
+            var isUpper = cp >= 65 && cp <= 90
+            var idx = isUpper ? (cp - 65) : (cp - 97)
+            var bits = idx.toString(2)
+            while (bits.length < 5) bits = "0" + bits
+            var grp = bits.replace(/0/g, "A").replace(/1/g, "B")
+            out.push(isUpper ? grp : grp.toLowerCase())
+        } else {
+            var h = cp.toString(16).toUpperCase()
+            while (h.length < 4) h = "0" + h
+            out.push("U+" + h)
+        }
+    }
+    return out.join(" ")
+}
+
+function baconianDecode(text) {
+    var trimmed = text.trim()
+    if (trimmed.length === 0) return ""
+    var tokens = trimmed.split(/\s+/)
+    var out = ""
+    for (var i = 0; i < tokens.length; i++) {
+        var tok = tokens[i]
+        if (/^U\+[0-9a-fA-F]{1,6}$/i.test(tok)) {
+            var cp = parseInt(tok.slice(2), 16)
+            if (cp > 0x10ffff) throw new Error("Code point out of range: " + tok)
+            out += String.fromCodePoint(cp)
+        } else if (tok.length === 5 && (/^[AB]{5}$/.test(tok) || /^[ab]{5}$/.test(tok))) {
+            var isUpper = tok === tok.toUpperCase()
+            var bits = tok.toUpperCase().replace(/A/g, "0").replace(/B/g, "1")
+            var idx = parseInt(bits, 2)
+            if (idx >= 26) throw new Error("Baconian letter groups range from AAAAA to BBAAB.")
+            out += String.fromCharCode((isUpper ? 65 : 97) + idx)
+        } else {
+            throw new Error("Use space-separated five-letter A/B groups or U+ escapes.")
+        }
+    }
+    return out
+}
+
+function railFenceTransform(text, opts, decrypt) {
+    var rails = cipherIntRange(opts && opts.rails !== undefined ? opts.rails : 3, "Rails", 2, 100)
+    var maxOff = 2 * rails - 3
+    var offset = cipherIntRange(opts && opts.offset !== undefined ? opts.offset : 0, "Offset", 0, maxOff)
+    if (text.length <= 1) return text
+    var period = 2 * (rails - 1)
+    var indices = []
+    for (var i = 0; i < text.length; i++) indices.push(i)
+    indices.sort(function(a, b) {
+        var ra = (a + offset) % period
+        var rb = (b + offset) % period
+        var ka = Math.min(ra, period - ra)
+        var kb = Math.min(rb, period - rb)
+        return (ka - kb) || (a - b)
+    })
+    return cipherPermute(text, indices, decrypt)
+}
+
+function monoalphabeticTransform(text, opts, decrypt) {
+    var alphabet = cipherLettersOnly(opts && opts.alphabet !== undefined ? opts.alphabet : "QWERTYUIOPASDFGHJKLZXCVBNM", "Alphabet")
+    var seen = {}
+    for (var i = 0; i < alphabet.length; i++) seen[alphabet[i]] = true
+    if (alphabet.length !== 26 || Object.keys(seen).length !== 26) {
+        throw new Error("The substitution alphabet must contain each A-Z letter once.")
+    }
+    var mapping = []
+    for (var j = 0; j < 26; j++) {
+        mapping[j] = decrypt ? alphabet.indexOf(UPPER_ALPHABET[j]) : UPPER_ALPHABET.indexOf(alphabet[j])
+    }
+    return cipherSubstitute(text, function(val) { return mapping[val] })
+}
+
+function affineTransform(text, opts, decrypt) {
+    var a = cipherIntRange(opts && opts.multiplier !== undefined ? opts.multiplier : 5, "Multiplier", 1, 25)
+    var b = cipherIntRange(opts && opts.offset !== undefined ? opts.offset : 8, "Offset", 0, 25)
+    if (gcdInt(a, 26) !== 1) throw new Error("The multiplier must be coprime with 26 (1,3,5,7,9,11,15,17,19,21,23,25).")
+    if (decrypt) {
+        var inv = 1
+        for (var k = 1; k < 26; k++) {
+            if ((a * k) % 26 === 1) { inv = k; break }
+        }
+        return cipherSubstitute(text, function(val) { return inv * (val - b) })
+    }
+    return cipherSubstitute(text, function(val) { return a * val + b })
+}
+
+function gronsfeldTransform(text, opts, decrypt) {
+    var digits = String(opts && opts.key !== undefined ? opts.key : "31415").trim()
+    if (!digits || /[^0-9]/.test(digits)) throw new Error("Enter digits 0-9 for the Gronsfeld key.")
+    var key = []
+    for (var i = 0; i < digits.length; i++) key.push(digits.charCodeAt(i) - 48)
+    return cipherSubstitute(text, function(val, idx) {
+        var shift = key[idx % key.length]
+        return decrypt ? (val - shift) : (val + shift)
+    })
+}
+
+function beaufortTransform(text, opts) {
+    var kStr = cipherLettersOnly(opts && opts.key !== undefined ? opts.key : "FORTIFICATION", "Key")
+    var key = []
+    for (var i = 0; i < kStr.length; i++) key.push(kStr.charCodeAt(i) - 65)
+    return cipherSubstitute(text, function(val, idx) {
+        return key[idx % key.length] - val
+    })
+}
+
+function autokeyTransform(text, opts, decrypt) {
+    var kStr = cipherLettersOnly(opts && opts.key !== undefined ? opts.key : "QUEENLY", "Key")
+    var key = []
+    for (var i = 0; i < kStr.length; i++) key.push(kStr.charCodeAt(i) - 65)
+    return cipherSubstitute(text, function(val, idx) {
+        var shift = key[idx]
+        var res = (((decrypt ? (val - shift) : (val + shift)) % 26) + 26) % 26
+        key.push(decrypt ? res : val)
+        return res
+    })
+}
+
+function columnarTransform(text, opts, decrypt) {
+    var key = cipherLettersOnly(opts && opts.key !== undefined ? opts.key : "ZEBRAS", "Key")
+    if (text.length === 0) return ""
+    var cols = []
+    for (var c = 0; c < key.length; c++) cols.push(c)
+    cols.sort(function(a, b) {
+        return (key.charCodeAt(a) - key.charCodeAt(b)) || (a - b)
+    })
+    var order = []
+    for (var ci = 0; ci < cols.length; ci++) {
+        for (var pos = cols[ci]; pos < text.length; pos += key.length) {
+            order.push(pos)
+        }
+    }
+    return cipherPermute(text, order, decrypt)
+}
+
+function buildPolybius(text, keyRaw) {
+    var key = cipherLettersOnly(keyRaw, "Key").replace(/J/g, "I")
+    var full = key + UPPER_ALPHABET.replace("J", "")
+    var square = ""
+    for (var i = 0; i < full.length; i++) {
+        if (square.indexOf(full[i]) < 0) square += full[i]
+    }
+    var msg = text.replace(/[^a-zA-Z]/g, "").toUpperCase().replace(/J/g, "I")
+    return { square: square, message: msg }
+}
+
+function bifidTransform(text, opts, decrypt) {
+    var poly = buildPolybius(text, opts && opts.key !== undefined ? opts.key : "FORTIFICATION")
+    var period = cipherIntRange(opts && opts.period !== undefined ? opts.period : 5, "Period", 1, 10000)
+    var square = poly.square
+    var message = poly.message
+    if (message.length === 0) return ""
+    var out = ""
+    for (var start = 0; start < message.length; start += period) {
+        var block = message.slice(start, start + period)
+        var rows = []
+        var cols = []
+        for (var i = 0; i < block.length; i++) {
+            var pos = square.indexOf(block[i])
+            rows.push(Math.floor(pos / 5))
+            cols.push(pos % 5)
+        }
+        var stream = []
+        if (decrypt) {
+            for (var d = 0; d < block.length; d++) {
+                stream.push(rows[d], cols[d])
+            }
+            for (var k = 0; k < block.length; k++) {
+                out += square[stream[k] * 5 + stream[block.length + k]]
+            }
+        } else {
+            for (var r = 0; r < rows.length; r++) stream.push(rows[r])
+            for (var c = 0; c < cols.length; c++) stream.push(cols[c])
+            for (var p = 0; p < stream.length; p += 2) {
+                out += square[stream[p] * 5 + stream[p + 1]]
+            }
+        }
+    }
+    return out
+}
+
+function playfairTransform(text, opts, decrypt) {
+    var filler = String(opts && opts.filler !== undefined ? opts.filler : "X").toUpperCase()
+    if (filler !== "X" && filler !== "Q" && filler !== "Z") {
+        throw new Error("Choose X, Q, or Z as the filler.")
+    }
+    var poly = buildPolybius(text, opts && opts.key !== undefined ? opts.key : "PLAYFAIR")
+    var square = poly.square
+    var message = poly.message
+    if (message.length === 0) return ""
+    var pairs = []
+    if (decrypt) {
+        if (message.length % 2 !== 0) {
+            throw new Error("Playfair ciphertext must contain an even number of letters.")
+        }
+        for (var i = 0; i < message.length; i += 2) {
+            pairs.push([message[i], message[i + 1]])
+        }
+    } else {
+        var idx = 0
+        while (idx < message.length) {
+            var first = message[idx]
+            var second = (idx + 1 < message.length) ? message[idx + 1] : ""
+            idx++
+            if (second && second !== first) {
+                idx++
+            } else {
+                second = filler
+                if (second === first) second = first !== "Q" ? "Q" : "X"
+            }
+            pairs.push([first, second])
+        }
+    }
+    var out = ""
+    var step = decrypt ? -1 : 1
+    for (var p = 0; p < pairs.length; p++) {
+        var posA = square.indexOf(pairs[p][0])
+        var posB = square.indexOf(pairs[p][1])
+        var rowA = Math.floor(posA / 5), colA = posA % 5
+        var rowB = Math.floor(posB / 5), colB = posB % 5
+        if (rowA === rowB) {
+            colA = (colA + step + 5) % 5
+            colB = (colB + step + 5) % 5
+        } else if (colA === colB) {
+            rowA = (rowA + step + 5) % 5
+            rowB = (rowB + step + 5) % 5
+        } else {
+            var tmp = colA; colA = colB; colB = tmp
+        }
+        out += square[rowA * 5 + colA] + square[rowB * 5 + colB]
     }
     return out
 }
@@ -1661,6 +1970,7 @@ var CATEGORIES = [
     { id: "base", label: "Base & Bytes" },
     { id: "web", label: "Web & Escapes" },
     { id: "ciphers", label: "Ciphers" },
+    { id: "aead", label: "Authenticated" },
     { id: "bitwise", label: "Bitwise & Hash" },
     { id: "inspect", label: "Inspect" }
 ]
@@ -1792,10 +2102,11 @@ var CODECS = [
     // --- Web & Escapes ---
     {
         id: "url", name: "URL", category: "web", kind: "bidirectional",
-        keywords: "percent uri query double",
+        keywords: "percent uri query form double",
         options: [
             { key: "variant", label: "Mode", type: "choice", choices: [
                 { value: "component", label: "Component" },
+                { value: "form", label: "Form (+)" },
                 { value: "all", label: "All Bytes (%XX)" },
                 { value: "double", label: "Double (%25XX)" }
             ], defaultValue: "component" }
@@ -1848,8 +2159,12 @@ var CODECS = [
     {
         id: "json", name: "JSON", category: "web", kind: "bidirectional",
         encodeLabel: "Pretty", decodeLabel: "Minify",
-        keywords: "format beautify minify",
+        keywords: "format beautify minify string quote",
         options: [
+            { key: "mode", label: "Mode", type: "choice", choices: [
+                { value: "document", label: "Document" },
+                { value: "string", label: "JSON String" }
+            ], defaultValue: "document" },
             { key: "indent", label: "Indent", type: "choice", choices: [
                 { value: "2", label: "2 spaces" },
                 { value: "4", label: "4 spaces" }
@@ -1889,19 +2204,145 @@ var CODECS = [
         encode: atbashTransform, decode: atbashTransform
     },
     {
+        id: "baconian", name: "Baconian", category: "ciphers", kind: "bidirectional",
+        keywords: "bacon binary ab steganography cipher",
+        options: [],
+        encode: baconianEncode, decode: baconianDecode
+    },
+    {
+        id: "railfence", name: "Rail Fence", category: "ciphers", kind: "bidirectional",
+        keywords: "zigzag transposition rails cipher",
+        options: [
+            { key: "rails", label: "Rails", type: "int", min: 2, max: 100, defaultValue: 3 },
+            { key: "offset", label: "Offset", type: "int", min: 0, max: 197, defaultValue: 0 }
+        ],
+        encode: function(s, o) { return railFenceTransform(s, o, false) },
+        decode: function(s, o) { return railFenceTransform(s, o, true) }
+    },
+    {
+        id: "monoalphabetic", name: "Substitution", category: "ciphers", kind: "bidirectional",
+        keywords: "monoalphabetic alphabet cipher",
+        options: [
+            { key: "alphabet", label: "Alphabet", type: "text", defaultValue: "QWERTYUIOPASDFGHJKLZXCVBNM", placeholder: "26 unique A-Z letters" }
+        ],
+        encode: function(s, o) { return monoalphabeticTransform(s, o, false) },
+        decode: function(s, o) { return monoalphabeticTransform(s, o, true) }
+    },
+    {
+        id: "affine", name: "Affine", category: "ciphers", kind: "bidirectional",
+        keywords: "linear modular math cipher",
+        options: [
+            { key: "multiplier", label: "Multiplier", type: "int", min: 1, max: 25, defaultValue: 5 },
+            { key: "offset", label: "Offset", type: "int", min: 0, max: 25, defaultValue: 8 }
+        ],
+        encode: function(s, o) { return affineTransform(s, o, false) },
+        decode: function(s, o) { return affineTransform(s, o, true) }
+    },
+    {
         id: "vigenere", name: "Vigenère", category: "ciphers", kind: "bidirectional",
         keywords: "vigenere polyalphabetic cipher key",
         options: [
-            { key: "key", label: "Key", type: "text", defaultValue: "KEY", placeholder: "Alphabetic key..." }
+            { key: "key", label: "Key", type: "text", defaultValue: "LEMON", placeholder: "Alphabetic key..." }
         ],
         encode: function(s, o) { return vigenereTransform(s, o && o.key, false) },
         decode: function(s, o) { return vigenereTransform(s, o && o.key, true) }
+    },
+    {
+        id: "gronsfeld", name: "Gronsfeld", category: "ciphers", kind: "bidirectional",
+        keywords: "numeric vigenere polyalphabetic cipher",
+        options: [
+            { key: "key", label: "Key", type: "text", defaultValue: "31415", placeholder: "Digits 0-9..." }
+        ],
+        encode: function(s, o) { return gronsfeldTransform(s, o, false) },
+        decode: function(s, o) { return gronsfeldTransform(s, o, true) }
+    },
+    {
+        id: "beaufort", name: "Beaufort", category: "ciphers", kind: "self-inverse",
+        keywords: "reciprocal polyalphabetic cipher",
+        options: [
+            { key: "key", label: "Key", type: "text", defaultValue: "FORTIFICATION", placeholder: "Alphabetic key..." }
+        ],
+        encode: beaufortTransform, decode: beaufortTransform
+    },
+    {
+        id: "autokey", name: "Autokey", category: "ciphers", kind: "bidirectional",
+        keywords: "running key polyalphabetic cipher",
+        options: [
+            { key: "key", label: "Key", type: "text", defaultValue: "QUEENLY", placeholder: "Alphabetic key..." }
+        ],
+        encode: function(s, o) { return autokeyTransform(s, o, false) },
+        decode: function(s, o) { return autokeyTransform(s, o, true) }
+    },
+    {
+        id: "columnar", name: "Columnar", category: "ciphers", kind: "bidirectional",
+        keywords: "columnar transposition grid cipher",
+        options: [
+            { key: "key", label: "Key", type: "text", defaultValue: "ZEBRAS", placeholder: "Alphabetic key..." }
+        ],
+        encode: function(s, o) { return columnarTransform(s, o, false) },
+        decode: function(s, o) { return columnarTransform(s, o, true) }
+    },
+    {
+        id: "playfair", name: "Playfair", category: "ciphers", kind: "bidirectional",
+        keywords: "digraph polybius 5x5 cipher",
+        options: [
+            { key: "key", label: "Key", type: "text", defaultValue: "PLAYFAIR", placeholder: "Alphabetic key..." },
+            { key: "filler", label: "Filler", type: "choice", choices: [
+                { value: "X", label: "X" },
+                { value: "Q", label: "Q" },
+                { value: "Z", label: "Z" }
+            ], defaultValue: "X" }
+        ],
+        encode: function(s, o) { return playfairTransform(s, o, false) },
+        decode: function(s, o) { return playfairTransform(s, o, true) }
+    },
+    {
+        id: "bifid", name: "Bifid", category: "ciphers", kind: "bidirectional",
+        keywords: "polybius fractionation period cipher",
+        options: [
+            { key: "key", label: "Key", type: "text", defaultValue: "FORTIFICATION", placeholder: "Alphabetic key..." },
+            { key: "period", label: "Period", type: "int", min: 1, max: 10000, defaultValue: 5 }
+        ],
+        encode: function(s, o) { return bifidTransform(s, o, false) },
+        decode: function(s, o) { return bifidTransform(s, o, true) }
     },
     {
         id: "morse", name: "Morse", category: "ciphers", kind: "bidirectional",
         keywords: "dots dashes telegraph",
         options: [],
         encode: morseEncode, decode: morseDecode
+    },
+
+    // --- Authenticated Encryption (AEAD via plugin/aead.py) ---
+    {
+        id: "aes128gcm", name: "AES-128-GCM", category: "aead", kind: "async-bidirectional",
+        encodeLabel: "Encrypt", decodeLabel: "Decrypt",
+        keySizeBytes: 16,
+        keywords: "aes gcm aead encrypt decrypt authenticated modern crypto",
+        options: [
+            { key: "key", label: "Key (32 hex)", type: "aead-key", defaultValue: "", placeholder: "32 hex chars (16 bytes)" },
+            { key: "aad", label: "AAD", type: "text", defaultValue: "", placeholder: "Optional associated data" }
+        ]
+    },
+    {
+        id: "aes256gcm", name: "AES-256-GCM", category: "aead", kind: "async-bidirectional",
+        encodeLabel: "Encrypt", decodeLabel: "Decrypt",
+        keySizeBytes: 32,
+        keywords: "aes gcm aead encrypt decrypt authenticated modern crypto",
+        options: [
+            { key: "key", label: "Key (64 hex)", type: "aead-key", defaultValue: "", placeholder: "64 hex chars (32 bytes)" },
+            { key: "aad", label: "AAD", type: "text", defaultValue: "", placeholder: "Optional associated data" }
+        ]
+    },
+    {
+        id: "chacha20poly1305", name: "ChaCha20-Poly1305", category: "aead", kind: "async-bidirectional",
+        encodeLabel: "Encrypt", decodeLabel: "Decrypt",
+        keySizeBytes: 32,
+        keywords: "chacha poly1305 aead encrypt decrypt authenticated modern crypto",
+        options: [
+            { key: "key", label: "Key (64 hex)", type: "aead-key", defaultValue: "", placeholder: "64 hex chars (32 bytes)" },
+            { key: "aad", label: "AAD", type: "text", defaultValue: "", placeholder: "Optional associated data" }
+        ]
     },
 
     // --- Bitwise & Hash ---
@@ -1975,11 +2416,12 @@ function defaultOptionsFor(id) {
     return out
 }
 
-function filterCodecs(categoryId, query) {
+function filterCodecs(categoryId, query, chainableOnly) {
     var q = (query || "").trim().toLowerCase()
     var out = []
     for (var i = 0; i < CODECS.length; i++) {
         var c = CODECS[i]
+        if (chainableOnly && c.kind === "async-bidirectional") continue
         if (categoryId && categoryId !== "all" && c.category !== categoryId && q.length === 0) continue
         if (q.length > 0) {
             var hay = (c.id + " " + c.name + " " + (c.keywords || "") + " " + c.category).toLowerCase()
@@ -1993,6 +2435,9 @@ function filterCodecs(categoryId, query) {
 function runCodec(id, input, encodeDirection, opts) {
     var codec = getCodec(id)
     if (!codec) throw new Error("Unknown codec: " + id)
+    if (codec.kind === "async-bidirectional") {
+        throw new Error(codec.name + " runs via the authenticated crypto worker.")
+    }
     var merged = defaultOptionsFor(id)
     if (opts) {
         for (var k in opts) {

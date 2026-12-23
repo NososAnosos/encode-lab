@@ -2,11 +2,13 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import Quickshell
+import Quickshell.Io
 import "codecs.js" as Codecs
 
 Item {
     id: root
     property var shell: null
+    property var manifest: null
 
     // Single-mode state
     property bool chainMode: false
@@ -16,6 +18,12 @@ Item {
     property bool encodeDirection: true
     property var codecOptionsById: ({})
     property int optionsRevision: 0
+
+    // Async AEAD worker state
+    property bool aeadBusy: false
+    property string aeadPendingRequest: ""
+    property string aeadPendingCodecId: ""
+    property string aeadPendingMode: ""
 
     // Pipeline / Chain state
     property var pipelineSteps: [
@@ -33,8 +41,9 @@ Item {
     property int outputByteCount: 0
 
     readonly property var activeCodec: Codecs.getCodec(activeCodecId)
-    readonly property var filteredCodecs: Codecs.filterCodecs(activeCategory, searchQuery)
-    readonly property var chainFilteredCodecs: Codecs.filterCodecs("all", chainSearchQuery)
+    readonly property bool isAeadMode: !chainMode && activeCodec.kind === "async-bidirectional"
+    readonly property var filteredCodecs: Codecs.filterCodecs(activeCategory, searchQuery, false)
+    readonly property var chainFilteredCodecs: Codecs.filterCodecs("all", chainSearchQuery, true)
 
     function open(payload) {
         win.visible = true
@@ -42,10 +51,88 @@ Item {
         recompute()
     }
 
-    function closeLab() {
+    function close() {
         win.visible = false
+    }
+
+    function closeLab() {
+        close()
         if (shell && shell.hide) {
-            shell.hide("encoding")
+            shell.hide((manifest && manifest.id) ? manifest.id : "nosos.encoding")
+        }
+    }
+
+    function generateAeadKey(codecId) {
+        if (aeadBusy) return
+        aeadPendingCodecId = codecId
+        aeadPendingMode = "key"
+        aeadPendingRequest = JSON.stringify({ mode: "key", codec: codecId }) + "\n"
+        aeadBusy = true
+        statusMessage = "Generating key..."
+        statusIsError = false
+        aeadWorker.running = true
+    }
+
+    function runAead() {
+        if (aeadBusy || !isAeadMode) return
+        var src = inputArea.text
+        var opts = currentSingleOptions()
+        aeadPendingCodecId = activeCodecId
+        aeadPendingMode = encodeDirection ? "encode" : "decode"
+        aeadPendingRequest = JSON.stringify({
+            mode: aeadPendingMode,
+            codec: activeCodecId,
+            value: src,
+            key: opts.key || "",
+            aad: opts.aad || ""
+        }) + "\n"
+        aeadBusy = true
+        statusMessage = encodeDirection ? "Encrypting..." : "Decrypting..."
+        statusIsError = false
+        aeadWorker.running = true
+    }
+
+    Process {
+        id: aeadWorker
+        command: ["python3", "-B", decodeURIComponent(Qt.resolvedUrl("aead.py").toString().substring(7))]
+        stdinEnabled: true
+        onProcessIdChanged: {
+            if (processId > 0 && root.aeadPendingRequest.length > 0) {
+                write(root.aeadPendingRequest)
+            }
+        }
+        stdout: StdioCollector { id: aeadStdout }
+        stderr: StdioCollector { id: aeadStderr }
+        onExited: function(exitCode, exitStatus) {
+            root.aeadPendingRequest = ""
+            root.aeadBusy = false
+            try {
+                var resp = JSON.parse(aeadStdout.text)
+                if (resp.error) {
+                    if (root.aeadPendingMode !== "key") {
+                        outputArea.text = ""
+                        root.outputByteCount = 0
+                    }
+                    root.statusMessage = resp.error
+                    root.statusIsError = true
+                } else if (resp.key !== undefined) {
+                    root.setOptionValue(root.aeadPendingCodecId, "key", resp.key)
+                    root.statusMessage = "Generated random key for " + Codecs.getCodec(root.aeadPendingCodecId).name
+                    root.statusIsError = false
+                } else if (resp.value !== undefined) {
+                    outputArea.text = resp.value
+                    root.outputByteCount = Codecs.utf8ByteLength(resp.value)
+                    root.statusMessage = root.aeadPendingMode === "encode"
+                        ? "Encrypted (12-byte random nonce + tag)"
+                        : "Authenticated & decrypted"
+                    root.statusIsError = false
+                }
+            } catch (e) {
+                outputArea.text = ""
+                root.outputByteCount = 0
+                root.statusMessage = aeadStderr.text.trim() || "Authenticated crypto worker failed."
+                root.statusIsError = true
+            }
         }
     }
 
@@ -231,6 +318,12 @@ Item {
                     outputArea.text = res.output
                     outputByteCount = Codecs.utf8ByteLength(res.output)
                 }
+            } else if (isAeadMode) {
+                magicCandidates = []
+                if (!preserveStatus) {
+                    statusMessage = "Press " + (encodeDirection ? "Encrypt" : "Decrypt") + " (or Ctrl+Enter) to run " + activeCodec.name
+                    statusIsError = false
+                }
             } else {
                 if (activeCodecId === "magic") {
                     magicCandidates = Codecs.detectCandidates(src)
@@ -269,7 +362,7 @@ Item {
             inputArea.text = prevOut
             recompute()
         } else {
-            if (activeCodec.kind === "bidirectional") {
+            if (activeCodec.kind === "bidirectional" || activeCodec.kind === "async-bidirectional") {
                 encodeDirection = !encodeDirection
             } else if (activeCodecId === "xor") {
                 var curIo = getOptionValue("xor", "ioFormat", "text-to-hex")
@@ -277,7 +370,8 @@ Item {
                 else if (curIo === "hex-to-text") setOptionValue("xor", "ioFormat", "text-to-hex")
             }
             inputArea.text = prevOut
-            recompute()
+            if (isAeadMode) runAead()
+            else recompute()
         }
     }
 
@@ -455,11 +549,12 @@ Item {
                         }
                     }
 
-                    // Text option (e.g., XOR / Vigenere key)
+                    // Text option (e.g., XOR / Vigenere / Substitution / AAD)
                     Rectangle {
                         visible: opt.type === "text"
                         anchors.verticalCenter: parent.verticalCenter
-                        width: 150; height: 24; radius: 5
+                        width: opt.key === "alphabet" ? 230 : 150
+                        height: 24; radius: 5
                         color: "#11141c"
                         border.color: keyInput.activeFocus ? "#3b82f6" : "#2b3240"
                         border.width: 1
@@ -478,6 +573,72 @@ Item {
                             font.pixelSize: 11
                             text: String(optStrip.readOpt(optItem.opt))
                             onTextEdited: optStrip.writeOpt(optItem.opt, text)
+                        }
+                    }
+
+                    // AEAD Hex Key + Generate Key button
+                    Row {
+                        visible: opt.type === "aead-key"
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 6
+
+                        Rectangle {
+                            width: 260; height: 24; radius: 5
+                            color: "#11141c"
+                            border.color: aeadKeyInput.activeFocus ? "#3b82f6" : "#2b3240"
+                            border.width: 1
+
+                            TextInput {
+                                id: aeadKeyInput
+                                anchors.fill: parent
+                                anchors.leftMargin: 7
+                                anchors.rightMargin: 7
+                                verticalAlignment: TextInput.AlignVCenter
+                                clip: true
+                                color: "#e6ebf2"
+                                selectionColor: "#2563eb"
+                                selectedTextColor: "#ffffff"
+                                font.family: "monospace"
+                                font.pixelSize: 11
+                                text: String(optStrip.readOpt(optItem.opt))
+                                onTextEdited: optStrip.writeOpt(optItem.opt, text)
+
+                                Text {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    visible: aeadKeyInput.text.length === 0
+                                    textFormat: Text.PlainText
+                                    text: optItem.opt.placeholder || "Hex key..."
+                                    color: "#525b6a"
+                                    font.pixelSize: 10
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            height: 24
+                            width: genKeyTxt.implicitWidth + 14
+                            radius: 5
+                            color: genKeyMa.containsMouse ? "#28416d" : "#1c2a42"
+                            border.color: "#3b82f6"
+                            border.width: 1
+
+                            Text {
+                                id: genKeyTxt
+                                anchors.centerIn: parent
+                                textFormat: Text.PlainText
+                                text: root.aeadBusy ? "..." : "Generate Key"
+                                color: "#bfdbfe"
+                                font.pixelSize: 11
+                                font.weight: Font.Medium
+                            }
+
+                            MouseArea {
+                                id: genKeyMa
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: root.generateAeadKey(optStrip.targetCodecId)
+                            }
                         }
                     }
                 }
@@ -522,6 +683,14 @@ Item {
                 root.chainMode = !root.chainMode
                 root.recompute()
             }
+        }
+        Shortcut {
+            sequence: "Ctrl+Return"
+            onActivated: if (root.isAeadMode) root.runAead()
+        }
+        Shortcut {
+            sequence: "Ctrl+Enter"
+            onActivated: if (root.isAeadMode) root.runAead()
         }
         Shortcut {
             sequence: "Ctrl+K"
@@ -606,9 +775,9 @@ Item {
 
                 Item { Layout.fillWidth: true }
 
-                // Direction toggle (Single mode, bidirectional codecs)
+                // Direction toggle (Single mode, bidirectional & async-bidirectional codecs)
                 Rectangle {
-                    visible: !root.chainMode && root.activeCodec.kind === "bidirectional"
+                    visible: !root.chainMode && (root.activeCodec.kind === "bidirectional" || root.activeCodec.kind === "async-bidirectional")
                     height: 30
                     width: dirRow.implicitWidth + 8
                     radius: 8
@@ -656,9 +825,35 @@ Item {
                     }
                 }
 
+                // Explicit Run button for AEAD authenticated ciphers
+                Rectangle {
+                    visible: root.isAeadMode
+                    height: 30
+                    width: runAeadTxt.implicitWidth + 20
+                    radius: 8
+                    color: runAeadMa.containsMouse ? "#15803d" : "#16a34a"
+
+                    Text {
+                        id: runAeadTxt
+                        anchors.centerIn: parent
+                        textFormat: Text.PlainText
+                        text: root.aeadBusy ? "Working..." : (root.encodeDirection ? "Encrypt ↵" : "Decrypt ↵")
+                        color: "#ffffff"
+                        font.pixelSize: 12
+                        font.weight: Font.Medium
+                    }
+                    MouseArea {
+                        id: runAeadMa
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.runAead()
+                    }
+                }
+
                 // Kind badge for self-inverse / one-way modes
                 Rectangle {
-                    visible: !root.chainMode && root.activeCodec.kind !== "bidirectional"
+                    visible: !root.chainMode && root.activeCodec.kind !== "bidirectional" && root.activeCodec.kind !== "async-bidirectional"
                     height: 30
                     width: kindTxt.implicitWidth + 18
                     radius: 8
@@ -1394,7 +1589,7 @@ Item {
                             textFormat: Text.PlainText
                             text: root.chainMode
                                 ? ("CHAIN · " + root.pipelineSteps.length + " STEP" + (root.pipelineSteps.length === 1 ? "" : "S"))
-                                : (root.activeCodec.name.toUpperCase() + (root.activeCodec.kind === "bidirectional"
+                                : (root.activeCodec.name.toUpperCase() + ((root.activeCodec.kind === "bidirectional" || root.activeCodec.kind === "async-bidirectional")
                                     ? (" · " + (root.encodeDirection ? (root.activeCodec.encodeLabel || "ENCODE") : (root.activeCodec.decodeLabel || "DECODE")).toUpperCase())
                                     : ""))
                             color: "#5c687a"
