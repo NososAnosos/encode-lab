@@ -6,7 +6,7 @@ ShellRoot {
     function hide(id) { Qt.quit() }
 
     Loader {
-        source: Qt.url("file://" + Quickshell.env("HOME") + "/.config/omarchy/plugins/nosos.encoding/EncodingLab.qml")
+        source: Qt.resolvedUrl("plugin/EncodingLab.qml")
         onLoaded: {
             item.shell = app
             item.open("{}")
